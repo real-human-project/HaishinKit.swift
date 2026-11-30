@@ -13,6 +13,65 @@ import AppKit
 typealias View = NSView
 #endif
 
+public struct RTMPMediaMessage: Sendable {
+    public let type: UInt8
+    public let body: Data
+    /// Absolute milliseconds from the first encoded message on this track.
+    public let timestamp: UInt32
+    /// Source presentation time, independent of this track's RTMP timestamp origin.
+    public let presentationTime: CMTime
+    public let isKeyframe: Bool
+    public let isConfiguration: Bool
+
+    public init(type: UInt8, body: Data, timestamp: UInt32, isKeyframe: Bool, isConfiguration: Bool, presentationTime: CMTime = .invalid) {
+        self.type = type
+        self.body = body
+        self.timestamp = timestamp
+        self.presentationTime = presentationTime
+        self.isKeyframe = isKeyframe
+        self.isConfiguration = isConfiguration
+    }
+}
+
+private struct RTMPMediaOutputMessage: RTMPMessage {
+    let type: RTMPMessageType
+    let streamId: UInt32
+    let timestamp: UInt32
+    let payload: Data
+}
+
+private final class RTMPRecordingIngress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var accepting = false
+    private var tail: Task<Void, Never>?
+
+    func start() {
+        lock.withLock { accepting = true }
+    }
+
+    func enqueue(_ operation: @escaping @Sendable () async -> Void) {
+        lock.withLock {
+            guard accepting else {
+                return
+            }
+            let previous = tail
+            tail = Task {
+                await previous?.value
+                await operation()
+            }
+        }
+    }
+
+    func finish() -> Task<Void, Never>? {
+        lock.withLock {
+            accepting = false
+            let pending = tail
+            tail = nil
+            return pending
+        }
+    }
+}
+
 /// An object that provides the interface to control a one-way channel over an RTMPConnection.
 public actor RTMPStream {
     /// The error domain code.
@@ -226,21 +285,39 @@ public actor RTMPStream {
     private var statusContinuation: AsyncStream<RTMPStatus>.Continuation?
     private(set) var id: UInt32 = RTMPStream.defaultID
     package lazy var incoming = IncomingStream(self)
-    package lazy var outgoing = OutgoingStream()
+    package var outgoing: OutgoingStream { externalOutgoing ?? ownedOutgoing }
+    private lazy var ownedOutgoing = OutgoingStream()
+    private var externalOutgoing: OutgoingStream?
     private weak var connection: RTMPConnection?
     private var onFirstVideoOutput: (@Sendable (CMTime, TimeInterval) -> Void)?
+    private var mediaObserver: (@Sendable (RTMPMediaMessage) -> Bool)?
+    private var audioRecordingTimestamp: UInt32 = 0
+    private var videoRecordingTimestamp: UInt32 = 0
+    private var audioPresentationTime: CMTime = .invalid
+    private var videoPresentationTime: CMTime = .invalid
+    private var isEncoding = false
+    private var encodingFinished = false
+    private var audioEncodingTask: Task<Void, Never>?
+    private var videoEncodingTask: Task<Void, Never>?
+    private var videoInputTask: Task<Void, Never>?
+    private var encodingFinishTask: Task<Void, Never>?
+    private nonisolated let recordingIngress: RTMPRecordingIngress?
 
     private var audioFormat: AVAudioFormat? {
         didSet {
             guard audioFormat != oldValue else {
                 return
             }
-            switch readyState {
-            case .publishing:
+            if readyState == .publishing || isEncoding {
                 guard let message = RTMPAudioMessage(streamId: id, timestamp: 0, formatDescription: audioFormat?.formatDescription) else {
                     return
                 }
-                doOutput(oldValue == nil ? .zero : .one, chunkStreamId: .audio, message: message)
+                if observeMedia(message, timestamp: audioRecordingTimestamp, isConfiguration: true, presentationTime: audioPresentationTime) {
+                    doOutput(oldValue == nil ? .zero : .one, chunkStreamId: .audio, message: message)
+                }
+                return
+            }
+            switch readyState {
             case .playing:
                 if let audioFormat {
                     audioBuffer = AVAudioCompressedBuffer(format: audioFormat, packetCapacity: 1, maximumPacketSize: 1024 * Int(audioFormat.channelCount))
@@ -259,23 +336,23 @@ public actor RTMPStream {
             guard videoFormat != oldValue else {
                 return
             }
-            switch readyState {
-            case .publishing:
-                guard let message = RTMPVideoMessage(streamId: id, timestamp: 0, formatDescription: videoFormat) else {
-                    return
-                }
+            guard readyState == .publishing || isEncoding,
+                  let message = RTMPVideoMessage(streamId: id, timestamp: 0, formatDescription: videoFormat) else {
+                return
+            }
+            if observeMedia(message, timestamp: videoRecordingTimestamp, isConfiguration: true, presentationTime: videoPresentationTime) {
                 doOutput(oldValue == nil ? .zero : .one, chunkStreamId: .video, message: message)
-            default:
-                break
             }
         }
     }
 
     /// Creates a new stream.
-    public init(connection: RTMPConnection, fcPublishName: String? = nil) {
+    public init(connection: RTMPConnection, fcPublishName: String? = nil, outgoing: OutgoingStream? = nil) {
         self.connection = connection
         self.fcPublishName = fcPublishName
         self.requestTimeout = connection.requestTimeout
+        self.externalOutgoing = outgoing
+        self.recordingIngress = outgoing == nil ? nil : RTMPRecordingIngress()
         Task {
             await connection.addStream(self)
             if await connection.connected {
@@ -415,20 +492,22 @@ public actor RTMPStream {
             if let metadata {
                 try? send("@setDataFrame", arguments: "onMetaData", metadata)
             }
-            outgoing.startRunning()
-            Task {
-                for await audio in outgoing.audioOutputStream {
-                    append(audio.0, when: audio.1)
+            if externalOutgoing == nil {
+                outgoing.startRunning()
+                Task {
+                    for await audio in outgoing.audioOutputStream {
+                        append(audio.0, when: audio.1)
+                    }
                 }
-            }
-            Task {
-                for await video in outgoing.videoOutputStream {
-                    append(video)
+                Task {
+                    for await video in outgoing.videoOutputStream {
+                        append(video)
+                    }
                 }
-            }
-            Task {
-                for await video in outgoing.videoInputStream {
-                    outgoing.append(video: video)
+                Task {
+                    for await video in outgoing.videoInputStream {
+                        outgoing.append(video: video)
+                    }
                 }
             }
             return response
@@ -443,7 +522,9 @@ public actor RTMPStream {
         guard readyState == .playing || readyState == .publishing else {
             throw Error.invalidState
         }
-        outgoing.stopRunning()
+        if externalOutgoing == nil {
+            outgoing.stopRunning()
+        }
         av1Configuration = nil
         return try await withCheckedThrowingContinuation { continutation in
             self.continuation = continutation
@@ -585,6 +666,106 @@ public actor RTMPStream {
         onFirstVideoOutput = observer
     }
 
+    public func setMediaObserver(_ observer: (@Sendable (RTMPMediaMessage) -> Bool)?) {
+        mediaObserver = observer
+    }
+
+    /// External codecs have one encoding owner; transport legs never consume or stop them.
+    public func useOutgoing(_ outgoing: OutgoingStream) {
+        precondition(readyState == .idle && !isEncoding)
+        externalOutgoing = outgoing
+    }
+
+    public func startEncoding() async {
+        guard !isEncoding, !encodingFinished else {
+            return
+        }
+        audioTimestamp.clear()
+        videoTimestamp.clear()
+        audioRecordingTimestamp = 0
+        videoRecordingTimestamp = 0
+        audioPresentationTime = .invalid
+        videoPresentationTime = .invalid
+        audioFormat = nil
+        videoFormat = nil
+        let audioOutput = outgoing.audioOutputStream
+        let videoOutput = outgoing.videoOutputStream
+        let videoInput = outgoing.videoInputStream
+        outgoing.startRunning()
+        isEncoding = true
+        audioEncodingTask = Task {
+            for await audio in audioOutput {
+                append(audio.0, when: audio.1)
+            }
+        }
+        videoEncodingTask = Task {
+            for await video in videoOutput {
+                append(video)
+            }
+        }
+        videoInputTask = Task {
+            for await video in videoInput {
+                outgoing.append(video: video)
+            }
+        }
+        recordingIngress?.start()
+    }
+
+    /// Returns only after queued input, codec EOS, and all encoded callbacks have drained.
+    public func finishEncoding() async {
+        if let encodingFinishTask {
+            await encodingFinishTask.value
+            return
+        }
+        guard isEncoding else {
+            return
+        }
+        encodingFinished = true
+        let pendingInput = recordingIngress?.finish()
+        let finishing = Task {
+            await pendingInput?.value
+            outgoing.finishInput()
+            await videoInputTask?.value
+            outgoing.finishEncoding()
+            await audioEncodingTask?.value
+            await videoEncodingTask?.value
+            audioEncodingTask = nil
+            videoEncodingTask = nil
+            videoInputTask = nil
+            isEncoding = false
+        }
+        encodingFinishTask = finishing
+        await finishing.value
+    }
+
+    public func sendMedia(_ message: RTMPMediaMessage) async -> Bool {
+        guard readyState == .publishing, let connection,
+              message.type == 8 || message.type == 9 else {
+            return false
+        }
+        let output = RTMPMediaOutputMessage(
+            type: message.type == 8 ? .audio : .video,
+            streamId: id, timestamp: message.timestamp, payload: message.body
+        )
+        let length = await connection.doOutput(.zero, chunkStreamId: message.type == 8 ? .audio : .video, message: output)
+        info.byteCount += length
+        return true
+    }
+
+    private func observeMedia(_ message: some RTMPMessage, timestamp: UInt32, isConfiguration: Bool, presentationTime: CMTime) -> Bool {
+        guard let mediaObserver else {
+            return true
+        }
+        return mediaObserver(RTMPMediaMessage(
+            type: message.type.rawValue,
+            body: message.payload,
+            timestamp: timestamp,
+            isKeyframe: message.type == .video && (message.payload.first ?? 0) & 0x70 == 0x10,
+            isConfiguration: isConfiguration,
+            presentationTime: presentationTime
+        ))
+    }
+
     func doOutput(_ type: RTMPChunkType, chunkStreamId: RTMPChunkStreamId, message: some RTMPMessage) {
         Task {
             let length = await connection?.doOutput(type, chunkStreamId: chunkStreamId, message: message) ?? 0
@@ -668,7 +849,9 @@ public actor RTMPStream {
         guard let fcPublishName, readyState == .publishing else {
             return
         }
-        outgoing.stopRunning()
+        if externalOutgoing == nil {
+            outgoing.stopRunning()
+        }
         async let _ = try? connection?.call("FCUnpublish", arguments: fcPublishName)
         async let _ = try? connection?.call("deleteStream", arguments: id)
     }
@@ -745,6 +928,9 @@ public actor RTMPStream {
     private func makeMetadata() -> AMFObject {
         // https://github.com/shogo4405/HaishinKit.swift/issues/1410
         var metadata: AMFObject = ["duration": 0]
+        guard externalOutgoing == nil else {
+            return metadata
+        }
         if outgoing.videoInputFormat != nil {
             metadata["width"] = outgoing.videoSettings.videoSize.width
             metadata["height"] = outgoing.videoSettings.videoSize.height
@@ -788,12 +974,18 @@ extension RTMPStream: _Stream {
                 do {
                     let decodeTimeStamp = sampleBuffer.decodeTimeStamp.isValid ? sampleBuffer.decodeTimeStamp : sampleBuffer.presentationTimeStamp
                     let timedelta = try videoTimestamp.update(decodeTimeStamp)
+                    if mediaObserver != nil {
+                        videoRecordingTimestamp &+= timedelta
+                        videoPresentationTime = sampleBuffer.presentationTimeStamp
+                    }
                     frameCount += 1
                     videoFormat = sampleBuffer.formatDescription
                     guard let message = RTMPVideoMessage(streamId: id, timestamp: timedelta, sampleBuffer: sampleBuffer) else {
                         return
                     }
-                    doOutput(.one, chunkStreamId: .video, message: message)
+                    if observeMedia(message, timestamp: videoRecordingTimestamp, isConfiguration: false, presentationTime: videoPresentationTime) {
+                        doOutput(.one, chunkStreamId: .video, message: message)
+                    }
                     if let onFirstVideoOutput {
                         self.onFirstVideoOutput = nil
                         onFirstVideoOutput(sampleBuffer.presentationTimeStamp, ProcessInfo.processInfo.systemUptime)
@@ -830,11 +1022,17 @@ extension RTMPStream: _Stream {
         case let audioBuffer as AVAudioCompressedBuffer:
             do {
                 let timedelta = try audioTimestamp.update(when)
+                if mediaObserver != nil {
+                    audioRecordingTimestamp &+= timedelta
+                    audioPresentationTime = when.makeTime()
+                }
                 audioFormat = audioBuffer.format
                 guard let message = RTMPAudioMessage(streamId: id, timestamp: timedelta, audioBuffer: audioBuffer) else {
                     return
                 }
-                doOutput(.one, chunkStreamId: .audio, message: message)
+                if observeMedia(message, timestamp: audioRecordingTimestamp, isConfiguration: false, presentationTime: audioPresentationTime) {
+                    doOutput(.one, chunkStreamId: .audio, message: message)
+                }
             } catch {
                 logger.warn(error)
             }
@@ -868,10 +1066,18 @@ extension RTMPStream: MediaMixerOutput {
     }
 
     nonisolated public func mixer(_ mixer: MediaMixer, didOutput sampleBuffer: CMSampleBuffer) {
-        Task { await append(sampleBuffer) }
+        if let recordingIngress {
+            recordingIngress.enqueue { await self.append(sampleBuffer) }
+        } else {
+            Task { await append(sampleBuffer) }
+        }
     }
 
     nonisolated public func mixer(_ mixer: MediaMixer, didOutput buffer: AVAudioPCMBuffer, when: AVAudioTime) {
-        Task { await append(buffer, when: when) }
+        if let recordingIngress {
+            recordingIngress.enqueue { await self.append(buffer, when: when) }
+        } else {
+            Task { await append(buffer, when: when) }
+        }
     }
 }

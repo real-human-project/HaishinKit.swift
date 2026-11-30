@@ -134,6 +134,40 @@ final class AudioCodec {
         } while(outputStatus == .haveData && settings.format != .pcm)
     }
 
+    func finishEncoding() {
+        guard isRunning else {
+            return
+        }
+        if let audioConverter {
+            var error: NSError?
+            var status: AVAudioConverterOutputStatus
+            repeat {
+                let outputBuffer = self.outputBuffer
+                status = audioConverter.convert(to: outputBuffer, error: &error) { requestedFrames, inputStatus in
+                    guard let ringBuffer = self.ringBuffer, ringBuffer.counts > 0,
+                          let inputBuffer = self.inputBuffer as? AVAudioPCMBuffer else {
+                        inputStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    let frameCount = min(requestedFrames, min(inputBuffer.frameCapacity, UInt32(ringBuffer.counts)))
+                    inputBuffer.frameLength = frameCount
+                    _ = ringBuffer.render(frameCount, ioData: inputBuffer.mutableAudioBufferList)
+                    inputStatus.pointee = .haveData
+                    return inputBuffer
+                }
+                if status == .haveData {
+                    if audioTime.hasAnchor {
+                        audioTime.advanced(AVAudioFramePosition(audioConverter.outputFormat.streamDescription.pointee.mFramesPerPacket))
+                    }
+                    _outputStream.yield((outputBuffer, audioTime.at))
+                } else {
+                    releaseOutputBuffer(outputBuffer)
+                }
+            } while status == .haveData
+        }
+        stopRunning()
+    }
+
     private func makeInputBuffer() -> AVAudioBuffer? {
         guard let inputFormat else {
             return nil

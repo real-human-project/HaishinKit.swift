@@ -76,6 +76,11 @@ final class VideoCodec {
         }
     }
 
+    func finishEncoding() {
+        session?.finish()
+        stopRunning()
+    }
+
     func makeImageBufferAttributes(_ mode: VTSessionMode) -> [NSString: AnyObject]? {
         switch mode {
         case .compression:

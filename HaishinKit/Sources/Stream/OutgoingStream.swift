@@ -2,7 +2,8 @@ import AVFoundation
 import Foundation
 
 /// An object that provides a stream ingest feature.
-package final class OutgoingStream {
+/// Access and codec consumption must remain serialized by one encoding owner.
+public final class OutgoingStream: @unchecked Sendable {
     package private(set) var isRunning = false
 
     /// The asynchronous sequence for audio output.
@@ -11,7 +12,7 @@ package final class OutgoingStream {
     }
 
     /// Specifies the audio compression properties.
-    package var audioSettings: AudioCodecSettings {
+    public var audioSettings: AudioCodecSettings {
         get {
             audioCodec.settings
         }
@@ -29,7 +30,7 @@ package final class OutgoingStream {
     }
 
     /// Specifies the video compression properties.
-    package var videoSettings: VideoCodecSettings {
+    public var videoSettings: VideoCodecSettings {
         get {
             videoCodec.settings
         }
@@ -39,7 +40,7 @@ package final class OutgoingStream {
     }
 
     /// Specifies the video buffering count.
-    package var videoInputBufferCounts = -1
+    public var videoInputBufferCounts = -1
 
     /// The asynchronous sequence for video input buffer.
     package var videoInputStream: AsyncStream<CMSampleBuffer> {
@@ -59,6 +60,7 @@ package final class OutgoingStream {
 
     private var audioCodec = AudioCodec()
     private var videoCodec = VideoCodec()
+    private var acceptingInput = true
     private var videoInputContinuation: AsyncStream<CMSampleBuffer>.Continuation? {
         didSet {
             oldValue?.finish()
@@ -66,11 +68,14 @@ package final class OutgoingStream {
     }
 
     /// Create a new instance.
-    package init() {
+    public init() {
     }
 
     /// Appends a sample buffer for publish.
     package func append(_ sampleBuffer: CMSampleBuffer) {
+        guard acceptingInput else {
+            return
+        }
         switch sampleBuffer.formatDescription?.mediaType {
         case .audio:
             audioInputFormat = sampleBuffer.formatDescription
@@ -85,6 +90,9 @@ package final class OutgoingStream {
 
     /// Appends a sample buffer for publish.
     package func append(_ audioBuffer: AVAudioBuffer, when: AVAudioTime) {
+        guard acceptingInput else {
+            return
+        }
         audioInputFormat = audioBuffer.format.formatDescription
         audioCodec.append(audioBuffer, when: when)
     }
@@ -93,14 +101,26 @@ package final class OutgoingStream {
     package func append(video sampleBuffer: CMSampleBuffer) {
         videoCodec.append(sampleBuffer)
     }
+
+    package func finishInput() {
+        acceptingInput = false
+        videoInputContinuation?.finish()
+    }
+
+    package func finishEncoding() {
+        videoCodec.finishEncoding()
+        audioCodec.finishEncoding()
+        isRunning = false
+        videoInputContinuation = nil
+    }
 }
 
-extension OutgoingStream: Runner {
-    // MARK: Runner
+extension OutgoingStream {
     package func startRunning() {
         guard !isRunning else {
             return
         }
+        acceptingInput = true
         videoCodec.startRunning()
         audioCodec.startRunning()
         isRunning = true

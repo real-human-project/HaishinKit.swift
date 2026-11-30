@@ -56,6 +56,10 @@ extension VTDecompressionSession: VTSessionConvertible {
         }
     }
 
+    func finish() {
+        VTDecompressionSessionWaitForAsynchronousFrames(self)
+    }
+
     func invalidate() {
         VTDecompressionSessionInvalidate(self)
     }

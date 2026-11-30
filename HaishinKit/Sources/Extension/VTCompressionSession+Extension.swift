@@ -32,6 +32,10 @@ extension VTCompressionSession: VTSessionConvertible {
         }
     }
 
+    func finish() {
+        VTCompressionSessionCompleteFrames(self, untilPresentationTimeStamp: .invalid)
+    }
+
     func invalidate() {
         VTCompressionSessionInvalidate(self)
     }
