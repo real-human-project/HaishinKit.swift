@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreMedia
 import Foundation
+import HaishinKit
 
 protocol RTMPTimeConvertible {
     var seconds: TimeInterval { get }
@@ -19,22 +20,23 @@ struct RTMPTimestamp<T: RTMPTimeConvertible> {
     private var hasSample = false
 
     mutating func update(_ value: T) throws -> UInt32 {
-        guard !hasSample || updatedAt < value.seconds else {
+        let seconds = value.seconds
+        guard seconds.isFinite, !hasSample || updatedAt < seconds else {
             throw Error.invalidSequence
         }
         if !hasSample {
             hasSample = true
-            startedAt = value.seconds
-            updatedAt = value.seconds
+            startedAt = seconds
+            updatedAt = seconds
             return 0
         }
-        var timedelta = (value.seconds - updatedAt) * 1000
+        var timedelta = (seconds - updatedAt) * 1000
         timedeltaFraction += timedelta.truncatingRemainder(dividingBy: 1)
         if 1 <= timedeltaFraction {
             timedeltaFraction -= 1
             timedelta += 1
         }
-        updatedAt = value.seconds
+        updatedAt = seconds
         return UInt32(timedelta)
     }
 
@@ -62,7 +64,7 @@ struct RTMPTimestamp<T: RTMPTimeConvertible> {
 
 extension AVAudioTime: RTMPTimeConvertible {
     var seconds: TimeInterval {
-        AVAudioTime.seconds(forHostTime: hostTime)
+        makeTime().seconds
     }
 }
 

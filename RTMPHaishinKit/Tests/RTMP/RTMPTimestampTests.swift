@@ -39,6 +39,13 @@ import Testing
         #expect(try timestamp.update(CMTime(value: 1024, timescale: 48_000)) == 21)
     }
 
+    @Test func invalidTimesDoNotPoisonTheTransportClock() throws {
+        var timestamp = RTMPTimestamp<CMTime>()
+        #expect(throws: RTMPTimestamp<CMTime>.Error.self) { try timestamp.update(.invalid) }
+        #expect(try timestamp.update(.zero) == 0)
+        #expect(try timestamp.update(CMTime(value: 1, timescale: 50)) == 20)
+    }
+
     @Test func updateCMTime() throws {
         let times: [CMTime] = [
             CMTime(value: 286340171565869, timescale: 1000000000),

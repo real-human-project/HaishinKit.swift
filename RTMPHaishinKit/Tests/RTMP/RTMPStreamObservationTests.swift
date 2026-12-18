@@ -68,9 +68,9 @@ private final class MediaObservations: @unchecked Sendable {
         }
         _ = try await receive(RTMPHandshake.sigSize, from: peer)
         let stream = RTMPStream(connection: connection, outgoing: OutgoingStream(), publishOriginWait: missingAudio ? 0.02 : 2)
-        let audio: AVAudioCompressedBuffer?
-        if missingAudio { audio = nil } else { audio = try await encodedSilence() }
-        for start in [10, 20] {
+        for start in [0, 10, 20] {
+            let audio = missingAudio ? [] : try await encodedSilence(at: Double(start))
+            if !missingAudio { try #require(audio.count >= 2) }
             try await publish(stream)
             let observations = VideoOutputObservations()
             await stream.setFirstVideoOutputObserver(observations.record)
@@ -79,12 +79,12 @@ private final class MediaObservations: @unchecked Sendable {
             let first = CMTime(value: Int64(start * 1000 + 113), timescale: 1000)
             let next = CMTime(value: Int64(start * 1000 + 146), timescale: 1000)
             let beforeWire = await stream.appendBeforeWireOutput(try makeSample(time: first), observations: observations)
-            if let audio {
-                await stream.append(audio, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(start))))
+            if !missingAudio {
+                await stream.append(audio[0].0, when: audio[0].1)
             }
             await stream.append(try makeSample(time: next))
-            if let audio {
-                await stream.append(audio, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(start) + 1024.0 / 48_000)))
+            if !missingAudio {
+                await stream.append(audio[1].0, when: audio[1].1)
             }
             let timestamps = try await reading.value
             let firstOutput = try #require(await firstOutputs.next())
@@ -92,10 +92,12 @@ private final class MediaObservations: @unchecked Sendable {
             #expect(firstOutput.1 >= beforeWire)
             #expect(observations.snapshot.count == 1)
             let videoTimes = try #require(timestamps[.video])
-            #expect(videoTimes.first == (missingAudio ? 0 : 113))
+            let expectedFirstVideo = missingAudio ? 0 : Int(CMTimeConvertScale(
+                CMTimeSubtract(first, audio[0].1.makeTime()), timescale: 1000, method: .roundTowardNegativeInfinity).value)
+            #expect(videoTimes.first == UInt32(expectedFirstVideo))
             try #require(videoTimes.count == 2)
-            #expect(abs(Int(videoTimes[1]) - (missingAudio ? 33 : 146)) <= 1)
-            #expect(timestamps[.audio] == (missingAudio ? nil : [0, 21]))
+            #expect(abs(Int(videoTimes[1]) - (expectedFirstVideo + 33)) <= 1)
+            try #require(timestamps[.audio] == (missingAudio ? nil : [0, 21]))
             let journalObservations = VideoOutputObservations()
             await stream.setFirstVideoOutputObserver(journalObservations.record)
             let journalReading = Task { try await wireMediaTimestamps(from: peer, count: 1) }
@@ -271,7 +273,7 @@ private final class MediaObservations: @unchecked Sendable {
         #expect(await stream.sendMedia(message) == false)
     }
 
-    private func encodedSilence() async throws -> AVAudioCompressedBuffer {
+    private func encodedSilence(at start: Double) async throws -> [(AVAudioCompressedBuffer, AVAudioTime)] {
         let codec = AudioCodec()
         let output = codec.outputStream
         codec.startRunning()
@@ -279,12 +281,13 @@ private final class MediaObservations: @unchecked Sendable {
         let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
         pcm.frameLength = pcm.frameCapacity
         pcm.floatChannelData![0].initialize(repeating: 0, count: Int(pcm.frameLength))
-        codec.append(pcm, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: 10)))
+        codec.append(pcm, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: start)))
         codec.finishEncoding()
-        for await (buffer, _) in output {
-            return try #require(buffer as? AVAudioCompressedBuffer)
+        var packets: [(AVAudioCompressedBuffer, AVAudioTime)] = []
+        for await (buffer, time) in output {
+            packets.append((try #require(buffer as? AVAudioCompressedBuffer), time))
         }
-        throw CocoaError(.coderInvalidValue)
+        return packets
     }
 
     private func receive(_ count: Int, maximum: Int? = nil, from peer: NWConnection) async throws -> Data {
@@ -298,13 +301,22 @@ private final class MediaObservations: @unchecked Sendable {
     }
 
     private func wireMediaTimestamps(from peer: NWConnection, count: Int) async throws -> [RTMPMessageType: [UInt32]] {
+        let timeout = Task {
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            peer.cancel()
+        }
+        defer { timeout.cancel() }
         let buffer = RTMPChunkBuffer()
         var headers: [UInt16: RTMPChunkMessageHeader] = [:]
         var clocks: [UInt16: UInt32] = [:]
         var result: [RTMPMessageType: [UInt32]] = [:]
         var received = 0
         while received < count {
-            buffer.put(try await receive(1, maximum: 65536, from: peer))
+            let data: Data
+            do { data = try await receive(1, maximum: 65536, from: peer) }
+            catch NWError.posix(.ECANCELED) { return result }
+            catch CocoaError.fileReadCorruptFile { return result }
+            buffer.put(data)
             var rollback = buffer.position
             do {
                 while buffer.hasRemaining {
