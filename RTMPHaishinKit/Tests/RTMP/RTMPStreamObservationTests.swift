@@ -32,8 +32,8 @@ private final class MediaObservations: @unchecked Sendable {
 }
 
 @Suite struct RTMPStreamObservationTests {
-    @Test(.timeLimit(.minutes(1)))
-    func publishedWireTimestampsPreserveCaptureOffsetAcrossTracks() async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func publishedWireTimestampsPreserveCaptureOffsetAcrossTracks(missingAudio: Bool) async throws {
         let listener = try NWListener(using: .tcp)
         let queue = DispatchQueue(label: "RTMPStreamObservationTests.wire")
         let (states, stateUpdates) = AsyncStream<NWListener.State>.makeStream()
@@ -63,23 +63,28 @@ private final class MediaObservations: @unchecked Sendable {
             })
         }
         _ = try await receive(RTMPHandshake.sigSize, from: peer)
-        let stream = RTMPStream(connection: connection, outgoing: OutgoingStream())
-        let audio = try await encodedSilence()
+        let stream = RTMPStream(connection: connection, outgoing: OutgoingStream(), publishOriginWait: missingAudio ? 0.02 : 2)
+        let audio: AVAudioCompressedBuffer?
+        if missingAudio { audio = nil } else { audio = try await encodedSilence() }
         for start in [10, 20] {
             try await publish(stream)
-            let reading = Task { try await wireMediaTimestamps(from: peer, count: 4) }
+            let reading = Task { try await wireMediaTimestamps(from: peer, count: missingAudio ? 2 : 4) }
             let first = CMTime(value: Int64(start * 1000 + 113), timescale: 1000)
             let next = CMTime(value: Int64(start * 1000 + 146), timescale: 1000)
             await stream.append(try makeSample(seconds: 0, time: first))
-            await stream.append(audio, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(start))))
+            if let audio {
+                await stream.append(audio, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(start))))
+            }
             await stream.append(try makeSample(seconds: 0, time: next))
-            await stream.append(audio, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(start) + 1024.0 / 48_000)))
+            if let audio {
+                await stream.append(audio, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(start) + 1024.0 / 48_000)))
+            }
             let timestamps = try await reading.value
             let videoTimes = try #require(timestamps[.video])
-            #expect(videoTimes.first == 113)
+            #expect(videoTimes.first == (missingAudio ? 0 : 113))
             try #require(videoTimes.count == 2)
-            #expect(abs(Int(videoTimes[1]) - 146) <= 1)
-            #expect(timestamps[.audio] == [0, 21])
+            #expect(abs(Int(videoTimes[1]) - (missingAudio ? 33 : 146)) <= 1)
+            #expect(timestamps[.audio] == (missingAudio ? nil : [0, 21]))
             try await close(stream)
         }
         try await connection.close()
