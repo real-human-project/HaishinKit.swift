@@ -282,7 +282,7 @@ public actor RTMPStream {
     private var requestTimeout = RTMPConnection.defaultRequestTimeout
     private let publishOriginWait: TimeInterval
     private var publishTimestamp = RTMPPublishTimestamp()
-    private var publishHead: [(RTMPChunkType, any RTMPMessage, Bool)] = []
+    private var publishHead: [(RTMPChunkType, any RTMPMessage, Bool, CMTime)] = []
     private var publishHeadDeadline: Task<Void, Never>?
     private var expectedResponse: Code?
     package var bitRateStrategy: (any StreamBitRateStrategy)?
@@ -756,8 +756,10 @@ public actor RTMPStream {
             type: message.type == 8 ? .audio : .video,
             streamId: id, timestamp: message.timestamp, payload: message.body
         )
+        let observer = message.type == 9 && !message.isConfiguration ? takeFirstVideoOutputObserver(at: message.presentationTime) : nil
         let length = await connection.doOutput(.zero, chunkStreamId: message.type == 8 ? .audio : .video, message: output)
         info.byteCount += length
+        if length > 0 { observer?(message.presentationTime, ProcessInfo.processInfo.systemUptime) }
         return true
     }
 
@@ -782,16 +784,15 @@ public actor RTMPStream {
         publishTimestamp = RTMPPublishTimestamp()
     }
 
-    func outputMedia(_ message: some RTMPMessage, at time: CMTime) {
+    func outputMedia(_ message: some RTMPMessage, at time: CMTime, presentationTime: CMTime = .invalid) {
         guard readyState == .publishing else { return }
         publishTimestamp.observe(message.type, at: time)
         if publishTimestamp.origin != nil {
-            outputTimedMedia(message)
+            outputTimedMedia(message, presentationTime: presentationTime)
             return
         }
-        publishHead.append((.one, message, false))
-        if (audioTrackId == nil || publishTimestamp.firstTimes[.audio] != nil) &&
-           (videoTrackId == nil || publishTimestamp.firstTimes[.video] != nil) {
+        publishHead.append((.one, message, false, presentationTime))
+        if publishTimestamp.firstTimes[.audio] != nil && publishTimestamp.firstTimes[.video] != nil {
             flushPublishHead()
             return
         }
@@ -808,35 +809,45 @@ public actor RTMPStream {
         publishHeadDeadline?.cancel()
         publishHeadDeadline = nil
         publishTimestamp.resolve()
-        for (type, message, configuration) in publishHead {
+        for (type, message, configuration, presentationTime) in publishHead {
             if configuration {
                 doOutput(type, chunkStreamId: message.type == .audio ? .audio : .video, message: message)
             } else {
-                outputTimedMedia(message)
+                outputTimedMedia(message, presentationTime: presentationTime)
             }
         }
         publishHead.removeAll(keepingCapacity: true)
     }
 
-    private func outputTimedMedia(_ message: some RTMPMessage) {
+    private func outputTimedMedia(_ message: some RTMPMessage, presentationTime: CMTime) {
         let timestamp = publishTimestamp.timestamp(message.type, delta: message.timestamp)
         doOutput(.one, chunkStreamId: message.type == .audio ? .audio : .video,
-            message: RTMPMediaOutputMessage(type: message.type, streamId: id, timestamp: timestamp, payload: message.payload))
+            message: RTMPMediaOutputMessage(type: message.type, streamId: id, timestamp: timestamp, payload: message.payload),
+            presentationTime: presentationTime)
     }
 
     private func outputConfiguration(_ type: RTMPChunkType, message: some RTMPMessage) {
         if publishTimestamp.origin == nil, !publishHead.isEmpty {
-            publishHead.append((type, message, true))
+            publishHead.append((type, message, true, .invalid))
             return
         }
         doOutput(type, chunkStreamId: message.type == .audio ? .audio : .video, message: message)
     }
 
-    func doOutput(_ type: RTMPChunkType, chunkStreamId: RTMPChunkStreamId, message: some RTMPMessage) {
+    func doOutput(_ type: RTMPChunkType, chunkStreamId: RTMPChunkStreamId, message: some RTMPMessage, presentationTime: CMTime = .invalid) {
+        let observer = message.type == .video ? takeFirstVideoOutputObserver(at: presentationTime) : nil
         Task {
             let length = await connection?.doOutput(type, chunkStreamId: chunkStreamId, message: message) ?? 0
             info.byteCount += length
+            if length > 0 { observer?(presentationTime, ProcessInfo.processInfo.systemUptime) }
         }
+    }
+
+    private func takeFirstVideoOutputObserver(at time: CMTime) -> (@Sendable (CMTime, TimeInterval) -> Void)? {
+        guard time.isNumeric else { return nil }
+        let observer = onFirstVideoOutput
+        onFirstVideoOutput = nil
+        return observer
     }
 
     func dispatch(_ message: some RTMPMessage, type: RTMPChunkType) {
@@ -1050,11 +1061,7 @@ extension RTMPStream: _Stream {
                         return
                     }
                     if observeMedia(message, timestamp: videoRecordingTimestamp, isConfiguration: false, presentationTime: videoPresentationTime) {
-                        outputMedia(message, at: decodeTimeStamp)
-                    }
-                    if let onFirstVideoOutput {
-                        self.onFirstVideoOutput = nil
-                        onFirstVideoOutput(sampleBuffer.presentationTimeStamp, ProcessInfo.processInfo.systemUptime)
+                        outputMedia(message, at: decodeTimeStamp, presentationTime: sampleBuffer.presentationTimeStamp)
                     }
                 } catch {
                     logger.warn(error)

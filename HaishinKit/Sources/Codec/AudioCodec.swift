@@ -194,9 +194,7 @@ final class AudioCodec {
         if inputFormat.formatDescription.mediaSubType == .linearPCM {
             ringBuffer = AudioRingBuffer(inputFormat)
         }
-        if self.outputFormat?.sampleRate != outputFormat.sampleRate {
-            audioTime.reset()
-        }
+        audioTime.reset()
         if logger.isEnabledFor(level: .info) {
             logger.info("converter:", converter ?? "nil", ",inputFormat:", inputFormat, ",outputFormat:", outputFormat)
         }

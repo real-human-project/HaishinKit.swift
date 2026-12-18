@@ -11,9 +11,13 @@ import VideoToolbox
 private final class VideoOutputObservations: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [(CMTime, TimeInterval)] = []
+    private let notifications = AsyncStream<(CMTime, TimeInterval)>.makeStream()
+
+    var updates: AsyncStream<(CMTime, TimeInterval)> { notifications.stream }
 
     func record(_ time: CMTime, _ uptime: TimeInterval) {
         lock.withLock { values.append((time, uptime)) }
+        notifications.continuation.yield((time, uptime))
     }
 
     var snapshot: [(CMTime, TimeInterval)] { lock.withLock { values } }
@@ -68,57 +72,59 @@ private final class MediaObservations: @unchecked Sendable {
         if missingAudio { audio = nil } else { audio = try await encodedSilence() }
         for start in [10, 20] {
             try await publish(stream)
+            let observations = VideoOutputObservations()
+            await stream.setFirstVideoOutputObserver(observations.record)
+            var firstOutputs = observations.updates.makeAsyncIterator()
             let reading = Task { try await wireMediaTimestamps(from: peer, count: missingAudio ? 2 : 4) }
             let first = CMTime(value: Int64(start * 1000 + 113), timescale: 1000)
             let next = CMTime(value: Int64(start * 1000 + 146), timescale: 1000)
-            await stream.append(try makeSample(seconds: 0, time: first))
+            let beforeWire = await stream.appendBeforeWireOutput(try makeSample(time: first), observations: observations)
             if let audio {
                 await stream.append(audio, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(start))))
             }
-            await stream.append(try makeSample(seconds: 0, time: next))
+            await stream.append(try makeSample(time: next))
             if let audio {
                 await stream.append(audio, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(start) + 1024.0 / 48_000)))
             }
             let timestamps = try await reading.value
+            let firstOutput = try #require(await firstOutputs.next())
+            #expect(firstOutput.0 == first)
+            #expect(firstOutput.1 >= beforeWire)
+            #expect(observations.snapshot.count == 1)
             let videoTimes = try #require(timestamps[.video])
             #expect(videoTimes.first == (missingAudio ? 0 : 113))
             try #require(videoTimes.count == 2)
             #expect(abs(Int(videoTimes[1]) - (missingAudio ? 33 : 146)) <= 1)
             #expect(timestamps[.audio] == (missingAudio ? nil : [0, 21]))
+            let journalObservations = VideoOutputObservations()
+            await stream.setFirstVideoOutputObserver(journalObservations.record)
+            let journalReading = Task { try await wireMediaTimestamps(from: peer, count: 1) }
+            let journalMessage = try #require(RTMPVideoMessage(streamId: 0, timestamp: 200, sampleBuffer: makeSample(time: next)))
+            let beforeJournalWire = ProcessInfo.processInfo.systemUptime
+            #expect(await stream.sendMedia(RTMPMediaMessage(type: 9, body: journalMessage.payload,
+                timestamp: 200, isKeyframe: true, isConfiguration: false, presentationTime: next)))
+            #expect(try await journalReading.value[.video] == [200])
+            #expect(journalObservations.snapshot.count == 1)
+            #expect(journalObservations.snapshot.first?.0 == next)
+            #expect(journalObservations.snapshot.first.map { $0.1 >= beforeJournalWire } == true)
             try await close(stream)
         }
         try await connection.close()
         _ = await connecting.result
     }
 
-    @Test func firstVideoOutputIsOptInAndResettable() async throws {
-        let connection = RTMPConnection()
-        let stream = RTMPStream(connection: connection)
+    @Test func offlineVideoDoesNotReportWireOutput() async throws {
+        let stream = RTMPStream(connection: RTMPConnection())
         let observations = VideoOutputObservations()
-        let first = try makeSample(seconds: 1)
-        await stream.append(first)
-        #expect(observations.snapshot.isEmpty)
-
+        await stream.append(try makeSample(seconds: 1))
         await stream.setFirstVideoOutputObserver(observations.record)
-        let before = ProcessInfo.processInfo.systemUptime
         await stream.append(try makeSample(seconds: 2, codec: kCMVideoCodecType_JPEG))
-        #expect(observations.snapshot.isEmpty)
         await stream.append(try makeSample(seconds: 3))
         await stream.append(try makeSample(seconds: 4))
-        let initial = observations.snapshot
-        #expect(initial.count == 1)
-        #expect(initial.first?.0.seconds == 3)
-        #expect(initial.first.map { $0.1 >= before && $0.1 <= ProcessInfo.processInfo.systemUptime } == true)
-
-        await stream.setFirstVideoOutputObserver(observations.record)
-        await stream.append(try makeSample(seconds: 5))
-        await stream.append(try makeSample(seconds: 6))
-        #expect(observations.snapshot.map { $0.0.seconds } == [3, 5])
-
-        await stream.setFirstVideoOutputObserver(observations.record)
+        #expect(observations.snapshot.isEmpty)
         await stream.setFirstVideoOutputObserver(nil)
-        await stream.append(try makeSample(seconds: 7))
-        #expect(observations.snapshot.count == 2)
+        await stream.append(try makeSample(seconds: 5))
+        #expect(observations.snapshot.isEmpty)
     }
 
     @Test func recordingObserverGetsConfigurationAndAbsoluteTimestampsWithoutPublishing() async throws {
@@ -377,7 +383,11 @@ private final class MediaObservations: @unchecked Sendable {
         return try #require(sample)
     }
 
-    private func makeSample(seconds: Double, codec: CMVideoCodecType = kCMVideoCodecType_H264, time: CMTime? = nil) throws -> CMSampleBuffer {
+    private func makeSample(seconds: Double, codec: CMVideoCodecType = kCMVideoCodecType_H264, decodeSeconds: Double? = nil) throws -> CMSampleBuffer {
+        try makeSample(time: CMTime(seconds: seconds, preferredTimescale: 600), codec: codec, decodeSeconds: decodeSeconds)
+    }
+
+    private func makeSample(time: CMTime, codec: CMVideoCodecType = kCMVideoCodecType_H264, decodeSeconds: Double? = nil) throws -> CMSampleBuffer {
         var format: CMVideoFormatDescription?
         #expect(CMVideoFormatDescriptionCreate(
             allocator: kCFAllocatorDefault,
@@ -406,8 +416,8 @@ private final class MediaObservations: @unchecked Sendable {
         } == noErr)
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 30),
-            presentationTimeStamp: time ?? CMTime(seconds: seconds, preferredTimescale: 600),
-            decodeTimeStamp: .invalid
+            presentationTimeStamp: time,
+            decodeTimeStamp: decodeSeconds.map { CMTime(seconds: $0, preferredTimescale: 600) } ?? .invalid
         )
         var size = data.count
         var sample: CMSampleBuffer?
@@ -428,6 +438,12 @@ private final class MediaObservations: @unchecked Sendable {
 }
 
 private extension RTMPStream {
+    func appendBeforeWireOutput(_ sample: CMSampleBuffer, observations: VideoOutputObservations) -> TimeInterval {
+        append(sample)
+        #expect(observations.snapshot.isEmpty)
+        return ProcessInfo.processInfo.systemUptime
+    }
+
     func offerMixerInputsAndFinish(_ video: [CMSampleBuffer], audio: AVAudioPCMBuffer, mixer: MediaMixer) async {
         for sample in video {
             self.mixer(mixer, didOutput: sample)

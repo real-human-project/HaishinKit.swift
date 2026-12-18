@@ -25,7 +25,7 @@ final class AudioTime {
     }
 
     func anchor(_ time: CMTime, sampleRate: Double) {
-        guard anchorTime == nil else {
+        guard anchorTime == nil, time.isNumeric, sampleRate.isFinite, sampleRate > 0 else {
             return
         }
         self.sampleRate = sampleRate
@@ -35,7 +35,11 @@ final class AudioTime {
             // ReplayKit .appAudio
             sampleTime = Int64(Double(time.value) * sampleRate / Double(time.timescale))
         }
-        anchorTime = .init(hostTime: AVAudioTime.hostTime(forSeconds: time.seconds), sampleTime: sampleTime, atRate: sampleRate)
+        if time.seconds >= 0 {
+            anchorTime = .init(hostTime: AVAudioTime.hostTime(forSeconds: time.seconds), sampleTime: sampleTime, atRate: sampleRate)
+        } else {
+            anchorTime = .init(sampleTime: sampleTime, atRate: sampleRate)
+        }
     }
 
     func anchor(_ time: AVAudioTime) {
