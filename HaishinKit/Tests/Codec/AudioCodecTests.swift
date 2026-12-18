@@ -5,6 +5,33 @@ import Testing
 @testable import HaishinKit
 
 @Suite struct AudioCodecTests {
+    @Test func aacTimestampsPreserveCaptureTimeAcrossRestartAndDrain() async throws {
+        let encoder = HaishinKit.AudioCodec()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let outputFormat = try #require(AudioCodecSettings.Format.aac.makeOutputAudioFormat(format, sampleRate: 0, channelMap: nil))
+        let converter = try #require(AVAudioConverter(from: format, to: outputFormat))
+        let priming = Double(converter.primeInfo.leadingFrames) / format.sampleRate
+        #expect(priming > 0)
+        for start in [10.0, 20.0] {
+            let output = encoder.outputStream
+            encoder.startRunning()
+            let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096 + 500))
+            pcm.frameLength = pcm.frameCapacity
+            pcm.floatChannelData![0].initialize(repeating: 0, count: Int(pcm.frameLength))
+            encoder.append(pcm, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: start)))
+            encoder.finishEncoding()
+            var times: [Double] = []
+            for await (buffer, time) in output {
+                times.append(time.makeTime().seconds)
+                encoder.releaseOutputBuffer(buffer)
+            }
+            #expect(times.count >= 5)
+            for (index, time) in times.enumerated() {
+                #expect(abs(time + priming - (start + Double(index) * 1024 / format.sampleRate)) < 0.000001)
+            }
+        }
+    }
+
     @Test func aac_44100hz_step_1024() {
         let encoder = HaishinKit.AudioCodec()
         encoder.startRunning()

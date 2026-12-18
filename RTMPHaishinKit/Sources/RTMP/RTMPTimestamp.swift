@@ -16,12 +16,14 @@ struct RTMPTimestamp<T: RTMPTimeConvertible> {
     private var startedAt = kRTMPTimestamp_defaultTimeInterval
     private var updatedAt = kRTMPTimestamp_defaultTimeInterval
     private var timedeltaFraction: TimeInterval = kRTMPTimestamp_defaultTimeInterval
+    private var hasSample = false
 
     mutating func update(_ value: T) throws -> UInt32 {
-        guard updatedAt < value.seconds else {
+        guard !hasSample || updatedAt < value.seconds else {
             throw Error.invalidSequence
         }
-        if startedAt == 0 {
+        if !hasSample {
+            hasSample = true
             startedAt = value.seconds
             updatedAt = value.seconds
             return 0
@@ -54,6 +56,7 @@ struct RTMPTimestamp<T: RTMPTimeConvertible> {
         startedAt = kRTMPTimestamp_defaultTimeInterval
         updatedAt = kRTMPTimestamp_defaultTimeInterval
         timedeltaFraction = kRTMPTimestamp_defaultTimeInterval
+        hasSample = false
     }
 }
 
@@ -75,5 +78,26 @@ extension CMTime: RTMPTimeConvertible {
 extension RTMPTimestamp where T == CMTime {
     var value: CMTime {
         return CMTime(seconds: updatedAt, preferredTimescale: 1000)
+    }
+}
+
+struct RTMPPublishTimestamp {
+    private(set) var firstTimes: [RTMPMessageType: CMTime] = [:]
+    private(set) var origin: CMTime?
+    private var startedTracks: Set<RTMPMessageType> = []
+
+    mutating func observe(_ type: RTMPMessageType, at time: CMTime) {
+        if firstTimes[type] == nil { firstTimes[type] = time }
+    }
+
+    mutating func resolve() {
+        origin = firstTimes.values.min()
+    }
+
+    mutating func timestamp(_ type: RTMPMessageType, delta: UInt32) -> UInt32 {
+        guard startedTracks.insert(type).inserted,
+              let time = firstTimes[type], let origin else { return delta }
+        let offset = CMTimeSubtract(time, origin)
+        return UInt32(max(0, CMTimeConvertScale(offset, timescale: 1000, method: .roundTowardNegativeInfinity).value))
     }
 }

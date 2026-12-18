@@ -89,7 +89,10 @@ final class AudioCodec {
         if let audioBuffer = audioBuffer as? AVAudioPCMBuffer {
             ringBuffer?.append(audioBuffer, when: when)
             if !audioTime.hasAnchor {
-                audioTime.anchor(when.makeTime(), sampleRate: audioConverter.outputFormat.sampleRate)
+                let priming = settings.format == .aac
+                    ? CMTime(value: CMTimeValue(audioConverter.primeInfo.leadingFrames), timescale: CMTimeScale(audioConverter.inputFormat.sampleRate))
+                    : .zero
+                audioTime.anchor(CMTimeSubtract(when.makeTime(), priming), sampleRate: audioConverter.outputFormat.sampleRate)
             }
         }
         var outputStatus: AVAudioConverterOutputStatus = .endOfStream
@@ -118,11 +121,9 @@ final class AudioCodec {
             }
             switch outputStatus {
             case .haveData:
+                _outputStream.yield((outputBuffer, audioTime.at))
                 if audioTime.hasAnchor {
                     audioTime.advanced(AVAudioFramePosition(audioConverter.outputFormat.streamDescription.pointee.mFramesPerPacket))
-                    _outputStream.yield((outputBuffer, audioTime.at))
-                } else {
-                    _outputStream.yield((outputBuffer, audioTime.at))
                 }
                 inputBuffersCursor += 1
                 if inputBuffersCursor == inputBuffers.count {
@@ -156,10 +157,10 @@ final class AudioCodec {
                     return inputBuffer
                 }
                 if status == .haveData {
+                    _outputStream.yield((outputBuffer, audioTime.at))
                     if audioTime.hasAnchor {
                         audioTime.advanced(AVAudioFramePosition(audioConverter.outputFormat.streamDescription.pointee.mFramesPerPacket))
                     }
-                    _outputStream.yield((outputBuffer, audioTime.at))
                 } else {
                     releaseOutputBuffer(outputBuffer)
                 }

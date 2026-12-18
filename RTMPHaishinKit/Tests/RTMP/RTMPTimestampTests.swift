@@ -4,6 +4,41 @@ import Foundation
 import Testing
 
 @Suite struct RTMPTimestampTests {
+    @Test(arguments: [true, false])
+    func sharedPublishOriginPreservesTrackOffsets(audioArrivesFirst: Bool) {
+        var clock = RTMPPublishTimestamp()
+        let audio = CMTime(value: -2112, timescale: 48_000)
+        let video = CMTime(value: 113, timescale: 1000)
+        if audioArrivesFirst {
+            clock.observe(.audio, at: audio)
+            clock.observe(.video, at: video)
+        } else {
+            clock.observe(.video, at: video)
+            clock.observe(.audio, at: audio)
+        }
+        clock.resolve()
+        #expect(clock.timestamp(.audio, delta: 0) == 0)
+        #expect(clock.timestamp(.video, delta: 0) == 157)
+        #expect(clock.timestamp(.audio, delta: 21) == 21)
+        #expect(clock.timestamp(.video, delta: 33) == 33)
+        clock = RTMPPublishTimestamp()
+        clock.observe(.video, at: CMTime(value: 10, timescale: 1))
+        clock.observe(.audio, at: CMTime(value: 10_113, timescale: 1000))
+        clock.resolve()
+        #expect(clock.timestamp(.video, delta: 0) == 0)
+        #expect(clock.timestamp(.audio, delta: 0) == 113)
+    }
+
+    @Test func primingShiftedTimesCanCrossZero() throws {
+        var timestamp = RTMPTimestamp<CMTime>()
+        #expect(try timestamp.update(CMTime(value: -1024, timescale: 48_000)) == 0)
+        #expect(try timestamp.update(.zero) == 21)
+        #expect(try timestamp.update(CMTime(value: 1024, timescale: 48_000)) == 21)
+        timestamp.clear()
+        #expect(try timestamp.update(.zero) == 0)
+        #expect(try timestamp.update(CMTime(value: 1024, timescale: 48_000)) == 21)
+    }
+
     @Test func updateCMTime() throws {
         let times: [CMTime] = [
             CMTime(value: 286340171565869, timescale: 1000000000),

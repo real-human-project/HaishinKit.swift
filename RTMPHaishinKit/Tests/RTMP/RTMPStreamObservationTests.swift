@@ -1,9 +1,10 @@
 import AVFoundation
 import Foundation
+import Network
 import Testing
 import VideoToolbox
 
-import HaishinKit
+@testable import HaishinKit
 
 @testable import RTMPHaishinKit
 
@@ -31,6 +32,60 @@ private final class MediaObservations: @unchecked Sendable {
 }
 
 @Suite struct RTMPStreamObservationTests {
+    @Test(.timeLimit(.minutes(1)))
+    func publishedWireTimestampsPreserveCaptureOffsetAcrossTracks() async throws {
+        let listener = try NWListener(using: .tcp)
+        let queue = DispatchQueue(label: "RTMPStreamObservationTests.wire")
+        let (states, stateUpdates) = AsyncStream<NWListener.State>.makeStream()
+        let (peers, newPeers) = AsyncStream<NWConnection>.makeStream()
+        listener.stateUpdateHandler = { state in stateUpdates.yield(state) }
+        listener.newConnectionHandler = { peer in newPeers.yield(peer) }
+        listener.start(queue: queue)
+        defer { listener.cancel() }
+        for await state in states {
+            if case .ready = state { break }
+            if case .failed(let error) = state { throw error }
+        }
+        let port = try #require(listener.port)
+        let connection = RTMPConnection()
+        let connecting = Task { try await connection.connect("rtmp://127.0.0.1:\(port.rawValue)/live") }
+        var incoming = peers.makeAsyncIterator()
+        let peer = try #require(await incoming.next())
+        peer.start(queue: queue)
+        defer { peer.cancel() }
+        _ = try await receive(1 + RTMPHandshake.sigSize, from: peer)
+        var handshake = Data(count: 1 + 2 * RTMPHandshake.sigSize)
+        handshake[0] = RTMPHandshake.protocolVersion
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            peer.send(content: handshake, completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            })
+        }
+        _ = try await receive(RTMPHandshake.sigSize, from: peer)
+        let stream = RTMPStream(connection: connection, outgoing: OutgoingStream())
+        let audio = try await encodedSilence()
+        for start in [10, 20] {
+            try await publish(stream)
+            let reading = Task { try await wireMediaTimestamps(from: peer, count: 4) }
+            let first = CMTime(value: Int64(start * 1000 + 113), timescale: 1000)
+            let next = CMTime(value: Int64(start * 1000 + 146), timescale: 1000)
+            await stream.append(try makeSample(seconds: 0, time: first))
+            await stream.append(audio, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(start))))
+            await stream.append(try makeSample(seconds: 0, time: next))
+            await stream.append(audio, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: Double(start) + 1024.0 / 48_000)))
+            let timestamps = try await reading.value
+            let videoTimes = try #require(timestamps[.video])
+            #expect(videoTimes.first == 113)
+            try #require(videoTimes.count == 2)
+            #expect(abs(Int(videoTimes[1]) - 146) <= 1)
+            #expect(timestamps[.audio] == [0, 21])
+            try await close(stream)
+        }
+        try await connection.close()
+        _ = await connecting.result
+    }
+
     @Test func firstVideoOutputIsOptInAndResettable() async throws {
         let connection = RTMPConnection()
         let stream = RTMPStream(connection: connection)
@@ -154,9 +209,12 @@ private final class MediaObservations: @unchecked Sendable {
         #expect(messages.filter { $0.type == 8 && $0.isConfiguration }.count == 1)
         let audioFrames = messages.filter { $0.type == 8 && !$0.isConfiguration }
         #expect(audioFrames.count >= 2)
+        let output = try #require(AudioCodecSettings.Format.aac.makeOutputAudioFormat(format, sampleRate: 0, channelMap: nil))
+        let converter = try #require(AVAudioConverter(from: format, to: output))
+        let priming = Double(converter.primeInfo.leadingFrames) / format.sampleRate
         for (index, frame) in audioFrames.enumerated() {
             #expect(frame.presentationTime.isValid)
-            let expectedSeconds = 1 + Double(index + 1) * 1024 / 48_000
+            let expectedSeconds = 1 - priming + Double(index) * 1024 / 48_000
             #expect(abs(frame.presentationTime.seconds - expectedSeconds) < 0.000001)
         }
         #expect(messages.first { $0.type == 8 && $0.isConfiguration }?.presentationTime == audioFrames.first?.presentationTime)
@@ -200,6 +258,63 @@ private final class MediaObservations: @unchecked Sendable {
         #expect(await stream.info.byteCount == before + message.body.count)
         try await close(stream)
         #expect(await stream.sendMedia(message) == false)
+    }
+
+    private func encodedSilence() async throws -> AVAudioCompressedBuffer {
+        let codec = AudioCodec()
+        let output = codec.outputStream
+        codec.startRunning()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
+        pcm.frameLength = pcm.frameCapacity
+        pcm.floatChannelData![0].initialize(repeating: 0, count: Int(pcm.frameLength))
+        codec.append(pcm, when: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: 10)))
+        codec.finishEncoding()
+        for await (buffer, _) in output {
+            return try #require(buffer as? AVAudioCompressedBuffer)
+        }
+        throw CocoaError(.coderInvalidValue)
+    }
+
+    private func receive(_ count: Int, maximum: Int? = nil, from peer: NWConnection) async throws -> Data {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, any Error>) in
+            peer.receive(minimumIncompleteLength: count, maximumLength: maximum ?? count) { data, _, _, error in
+                if let error { continuation.resume(throwing: error) }
+                else if let data, data.count >= count { continuation.resume(returning: data) }
+                else { continuation.resume(throwing: CocoaError(.fileReadCorruptFile)) }
+            }
+        }
+    }
+
+    private func wireMediaTimestamps(from peer: NWConnection, count: Int) async throws -> [RTMPMessageType: [UInt32]] {
+        let buffer = RTMPChunkBuffer()
+        var headers: [UInt16: RTMPChunkMessageHeader] = [:]
+        var clocks: [UInt16: UInt32] = [:]
+        var result: [RTMPMessageType: [UInt32]] = [:]
+        var received = 0
+        while received < count {
+            buffer.put(try await receive(1, maximum: 65536, from: peer))
+            var rollback = buffer.position
+            do {
+                while buffer.hasRemaining {
+                    rollback = buffer.position
+                    let (type, id) = try buffer.getBasicHeader()
+                    if headers[id] == nil { headers[id] = RTMPChunkMessageHeader() }
+                    let header = try #require(headers[id])
+                    try buffer.getMessageHeader(type, messageHeader: header)
+                    guard let message = header.makeMessage() else { continue }
+                    header.reset()
+                    clocks[id] = type == .zero ? message.timestamp : clocks[id, default: 0] &+ message.timestamp
+                    guard message.type == .audio || message.type == .video,
+                          message.payload.count >= 2, message.payload[1] == 1 else { continue }
+                    result[message.type, default: []].append(clocks[id, default: 0])
+                    received += 1
+                }
+            } catch RTMPChunkError.bufferUnderflow {
+                buffer.position = rollback
+            }
+        }
+        return result
     }
 
     private func publish(_ stream: RTMPStream, metadata: @escaping @Sendable (AMFObject) -> AMFObject? = { _ in nil }) async throws {
@@ -257,7 +372,7 @@ private final class MediaObservations: @unchecked Sendable {
         return try #require(sample)
     }
 
-    private func makeSample(seconds: Double, codec: CMVideoCodecType = kCMVideoCodecType_H264, decodeSeconds: Double? = nil) throws -> CMSampleBuffer {
+    private func makeSample(seconds: Double, codec: CMVideoCodecType = kCMVideoCodecType_H264, time: CMTime? = nil) throws -> CMSampleBuffer {
         var format: CMVideoFormatDescription?
         #expect(CMVideoFormatDescriptionCreate(
             allocator: kCFAllocatorDefault,
@@ -286,8 +401,8 @@ private final class MediaObservations: @unchecked Sendable {
         } == noErr)
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 30),
-            presentationTimeStamp: CMTime(seconds: seconds, preferredTimescale: 600),
-            decodeTimeStamp: decodeSeconds.map { CMTime(seconds: $0, preferredTimescale: 600) } ?? .invalid
+            presentationTimeStamp: time ?? CMTime(seconds: seconds, preferredTimescale: 600),
+            decodeTimeStamp: .invalid
         )
         var size = data.count
         var sample: CMSampleBuffer?

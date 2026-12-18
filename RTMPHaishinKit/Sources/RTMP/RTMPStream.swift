@@ -280,6 +280,10 @@ public actor RTMPStream {
     private var audioTimestamp: RTMPTimestamp<AVAudioTime> = .init()
     private var videoTimestamp: RTMPTimestamp<CMTime> = .init()
     private var requestTimeout = RTMPConnection.defaultRequestTimeout
+    private let publishOriginWait: TimeInterval
+    private var publishTimestamp = RTMPPublishTimestamp()
+    private var publishHead: [(RTMPChunkType, any RTMPMessage, Bool)] = []
+    private var publishHeadDeadline: Task<Void, Never>?
     private var expectedResponse: Code?
     package var bitRateStrategy: (any StreamBitRateStrategy)?
     private var statusContinuation: AsyncStream<RTMPStatus>.Continuation?
@@ -313,7 +317,7 @@ public actor RTMPStream {
                     return
                 }
                 if observeMedia(message, timestamp: audioRecordingTimestamp, isConfiguration: true, presentationTime: audioPresentationTime) {
-                    doOutput(oldValue == nil ? .zero : .one, chunkStreamId: .audio, message: message)
+                    outputConfiguration(oldValue == nil ? .zero : .one, message: message)
                 }
                 return
             }
@@ -341,18 +345,19 @@ public actor RTMPStream {
                 return
             }
             if observeMedia(message, timestamp: videoRecordingTimestamp, isConfiguration: true, presentationTime: videoPresentationTime) {
-                doOutput(oldValue == nil ? .zero : .one, chunkStreamId: .video, message: message)
+                outputConfiguration(oldValue == nil ? .zero : .one, message: message)
             }
         }
     }
 
     /// Creates a new stream.
-    public init(connection: RTMPConnection, fcPublishName: String? = nil, outgoing: OutgoingStream? = nil) {
+    public init(connection: RTMPConnection, fcPublishName: String? = nil, outgoing: OutgoingStream? = nil, publishOriginWait: TimeInterval = 2) {
         self.connection = connection
         self.fcPublishName = fcPublishName
         self.requestTimeout = connection.requestTimeout
         self.externalOutgoing = outgoing
         self.recordingIngress = outgoing == nil ? nil : RTMPRecordingIngress()
+        self.publishOriginWait = publishOriginWait
         Task {
             await connection.addStream(self)
             if await connection.connected {
@@ -463,6 +468,7 @@ public actor RTMPStream {
             av1Configuration = nil
             audioTimestamp.clear()
             videoTimestamp.clear()
+            resetPublishTimestamp()
             let response = try await withCheckedThrowingContinuation { continuation in
                 readyState = .publish
                 expectedResponse = Code.publishStart
@@ -526,6 +532,8 @@ public actor RTMPStream {
             outgoing.stopRunning()
         }
         av1Configuration = nil
+        flushPublishHead()
+        resetPublishTimestamp()
         return try await withCheckedThrowingContinuation { continutation in
             self.continuation = continutation
             switch readyState {
@@ -681,6 +689,7 @@ public actor RTMPStream {
             return
         }
         audioTimestamp.clear()
+        resetPublishTimestamp()
         videoTimestamp.clear()
         audioRecordingTimestamp = 0
         videoRecordingTimestamp = 0
@@ -764,6 +773,63 @@ public actor RTMPStream {
             isConfiguration: isConfiguration,
             presentationTime: presentationTime
         ))
+    }
+
+    private func resetPublishTimestamp() {
+        publishHeadDeadline?.cancel()
+        publishHeadDeadline = nil
+        publishHead.removeAll(keepingCapacity: true)
+        publishTimestamp = RTMPPublishTimestamp()
+    }
+
+    func outputMedia(_ message: some RTMPMessage, at time: CMTime) {
+        guard readyState == .publishing else { return }
+        publishTimestamp.observe(message.type, at: time)
+        if publishTimestamp.origin != nil {
+            outputTimedMedia(message)
+            return
+        }
+        publishHead.append((.one, message, false))
+        if (audioTrackId == nil || publishTimestamp.firstTimes[.audio] != nil) &&
+           (videoTrackId == nil || publishTimestamp.firstTimes[.video] != nil) {
+            flushPublishHead()
+            return
+        }
+        guard publishHeadDeadline == nil else { return }
+        publishHeadDeadline = Task {
+            do { try await Task.sleep(nanoseconds: UInt64(max(0, publishOriginWait) * 1_000_000_000)) }
+            catch { return }
+            flushPublishHead()
+        }
+    }
+
+    func flushPublishHead() {
+        guard !publishHead.isEmpty else { return }
+        publishHeadDeadline?.cancel()
+        publishHeadDeadline = nil
+        publishTimestamp.resolve()
+        for (type, message, configuration) in publishHead {
+            if configuration {
+                doOutput(type, chunkStreamId: message.type == .audio ? .audio : .video, message: message)
+            } else {
+                outputTimedMedia(message)
+            }
+        }
+        publishHead.removeAll(keepingCapacity: true)
+    }
+
+    private func outputTimedMedia(_ message: some RTMPMessage) {
+        let timestamp = publishTimestamp.timestamp(message.type, delta: message.timestamp)
+        doOutput(.one, chunkStreamId: message.type == .audio ? .audio : .video,
+            message: RTMPMediaOutputMessage(type: message.type, streamId: id, timestamp: timestamp, payload: message.payload))
+    }
+
+    private func outputConfiguration(_ type: RTMPChunkType, message: some RTMPMessage) {
+        if publishTimestamp.origin == nil, !publishHead.isEmpty {
+            publishHead.append((type, message, true))
+            return
+        }
+        doOutput(type, chunkStreamId: message.type == .audio ? .audio : .video, message: message)
     }
 
     func doOutput(_ type: RTMPChunkType, chunkStreamId: RTMPChunkStreamId, message: some RTMPMessage) {
@@ -984,7 +1050,7 @@ extension RTMPStream: _Stream {
                         return
                     }
                     if observeMedia(message, timestamp: videoRecordingTimestamp, isConfiguration: false, presentationTime: videoPresentationTime) {
-                        doOutput(.one, chunkStreamId: .video, message: message)
+                        outputMedia(message, at: decodeTimeStamp)
                     }
                     if let onFirstVideoOutput {
                         self.onFirstVideoOutput = nil
@@ -1031,7 +1097,7 @@ extension RTMPStream: _Stream {
                     return
                 }
                 if observeMedia(message, timestamp: audioRecordingTimestamp, isConfiguration: false, presentationTime: audioPresentationTime) {
-                    doOutput(.one, chunkStreamId: .audio, message: message)
+                    outputMedia(message, at: when.makeTime())
                 }
             } catch {
                 logger.warn(error)
