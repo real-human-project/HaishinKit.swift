@@ -89,6 +89,25 @@ private final class MediaObservations: @unchecked Sendable {
         #expect(observations.snapshot.count == messages.count)
     }
 
+    @Test func nonReorderedVideoHasNoCompositionBiasForValidAndInvalidDecodeTimes() async throws {
+        let stream = RTMPStream(connection: RTMPConnection())
+        let observations = MediaObservations()
+        await stream.setMediaObserver(observations.record)
+        let samples = [
+            try makeSample(seconds: 1, decodeSeconds: 1),
+            try makeSample(seconds: 2),
+            try makeSample(seconds: 3, decodeSeconds: 3)
+        ]
+        for sample in samples {
+            await stream.append(sample)
+        }
+        let frames = observations.snapshot.filter { !$0.isConfiguration }
+        #expect(frames.count == samples.count)
+        #expect(frames.map(\.timestamp) == [0, 1000, 2000])
+        #expect(frames.map(\.presentationTime) == samples.map(\.presentationTimeStamp))
+        #expect(frames.map { $0.body.subdata(in: 2..<5) } == Array(repeating: Data([0, 0, 0]), count: samples.count))
+    }
+
     @Test func externalOutgoingSurvivesBuilderLegPublishCloseAndDelete() async throws {
         let outgoing = OutgoingStream()
         let connection = RTMPConnection()
@@ -238,7 +257,7 @@ private final class MediaObservations: @unchecked Sendable {
         return try #require(sample)
     }
 
-    private func makeSample(seconds: Double, codec: CMVideoCodecType = kCMVideoCodecType_H264) throws -> CMSampleBuffer {
+    private func makeSample(seconds: Double, codec: CMVideoCodecType = kCMVideoCodecType_H264, decodeSeconds: Double? = nil) throws -> CMSampleBuffer {
         var format: CMVideoFormatDescription?
         #expect(CMVideoFormatDescriptionCreate(
             allocator: kCFAllocatorDefault,
@@ -268,7 +287,7 @@ private final class MediaObservations: @unchecked Sendable {
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 30),
             presentationTimeStamp: CMTime(seconds: seconds, preferredTimescale: 600),
-            decodeTimeStamp: .invalid
+            decodeTimeStamp: decodeSeconds.map { CMTime(seconds: $0, preferredTimescale: 600) } ?? .invalid
         )
         var size = data.count
         var sample: CMSampleBuffer?

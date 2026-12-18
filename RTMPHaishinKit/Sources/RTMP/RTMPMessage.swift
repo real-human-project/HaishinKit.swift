@@ -462,7 +462,7 @@ struct RTMPAudioMessage: RTMPMessage {
  7.1.5. Video Message (9)
  */
 struct RTMPVideoMessage: RTMPMessage {
-    static let ctsOffset = 0.066
+    static let ctsOffset = 0.0
 
     // MARK: RTMPMessage
     let type: RTMPMessageType = .video
