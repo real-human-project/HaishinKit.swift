@@ -64,7 +64,7 @@ struct RTMPTimestamp<T: RTMPTimeConvertible> {
 
 extension AVAudioTime: RTMPTimeConvertible {
     var seconds: TimeInterval {
-        makeTime().seconds
+        isHostTimeValid ? AVAudioTime.seconds(forHostTime: hostTime) : makeTime().seconds
     }
 }
 
